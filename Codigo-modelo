@@ -1,0 +1,445 @@
+import pandas as pd
+import numpy as np
+import joblib
+import json
+
+from sklearn.model_selection import train_test_split, cross_val_score, KFold
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+from sklearn.pipeline import Pipeline
+from xgboost import XGBRegressor
+from sklearn.metrics import make_scorer, mean_squared_error, r2_score
+
+# === 1. Cargar dataset ===
+df = pd.read_csv("vehicle_price_prediction.csv")
+
+# === 2. Limpieza de columna accident_history  ===
+df["accident_history"] = df["accident_history"].replace(
+    ["", " ", "NA", "N/A", "na", "null", None, np.nan],
+    "None"
+)
+
+# === 3. Conversión de columnas numéricas con comas ===
+if "brand_popularity" in df.columns:
+    df["brand_popularity"] = (
+        df["brand_popularity"].astype(str)
+        .str.replace(",", ".", regex=False)
+        .astype(float)
+    )
+if "price" in df.columns:
+    df["price"] = (
+        df["price"].astype(str)
+        .str.replace(",", ".", regex=False)
+        .astype(float)
+    )
+
+# === 4. Separar X e y ===
+X = df.drop("price", axis=1)
+y = df["price"]
+
+# === 5. Definir columnas ===
+categorical_cols = ["make", "model", "transmission", "fuel_type",
+                    "drivetrain", "body_type", "accident_history",
+                    "seller_type", "condition", "trim"]
+
+numeric_cols = ["year", "mileage", "engine_hp", "owner_count",
+                "vehicle_age", "brand_popularity"]
+
+# === 6. Preprocesamiento ===
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num", StandardScaler(), numeric_cols),
+        ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_cols)
+    ]
+)
+
+# === 7. Modelo base ===
+xgb = XGBRegressor(
+    n_estimators=200,
+    learning_rate=0.1,
+    max_depth=6,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    random_state=42,
+    n_jobs=-1
+)
+
+# === 8. Modelo con transformación log <-> exp ===
+xgb_model = Pipeline(steps=[
+    ("preprocessor", preprocessor),
+    ("regressor", TransformedTargetRegressor(
+        regressor=xgb,
+        func=np.log1p,      # aplica log(1+y)
+        inverse_func=np.expm1  # aplica exp(y)-1 al predecir
+    ))
+])
+
+print("Entrenando modelo con log(price) dentro del pipeline... ⏳")
+xgb_model.fit(X, y)
+
+# === 9. Guardar modelo entrenado ===
+joblib.dump(xgb_model, "xgb_model_log_pipeline.pkl")
+
+# === 10. Validación Cruzada ===
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+mse_scores = cross_val_score(xgb_model, X, y, cv=kf,
+                             scoring=make_scorer(mean_squared_error))
+r2_scores = cross_val_score(xgb_model, X, y, cv=kf,
+                            scoring=make_scorer(r2_score))
+
+mean_mse = np.mean(mse_scores)
+mean_r2 = np.mean(r2_scores)
+
+print("Resultados Cross-Validation con log-transform automático:")
+print(f"Promedio MSE: {mean_mse:,.2f}")
+print(f"Promedio R²: {mean_r2:.4f}")
+
+# === Extra: estadísticas del target (precio) ===
+price_mean = y.mean()
+price_std = y.std()
+
+print("\n=== Estadísticas del Precio ===")
+print(f"Precio Promedio: {price_mean:,.2f}")
+print(f"Desviación Estándar: {price_std:,.2f}")
+
+# Cálculo del RMSE a partir del MSE
+rmse = np.sqrt(abs(mean_mse))
+print(f"RMSE (Error típico): {rmse:,.2f}")
+
+# Error relativo promedio
+error_pct = (rmse / price_mean) * 100
+print(f"Error Relativo Promedio: {error_pct:.2f}%")
+
+# === 11. Guardar métricas en JSON ===
+metrics = {
+    "mse": float(mean_mse),
+    "rmse": float(rmse),
+    "r2": float(mean_r2),
+    "error_pct": float(error_pct),
+    "mean_price": float(price_mean),
+    "std_price": float(price_std)
+}
+
+with open("metrics.json", "w") as f:
+    json.dump(metrics, f, indent=4)
+
+print("\n✅ Modelo y métricas guardados con éxito: xgb_model_log_pipeline.pkl, metrics.json")
+
+# === 12. Ejemplo de predicciones ===
+# === 12. Ejemplo de predicciones ===
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+
+# Predicciones completas sobre el set de test
+y_pred = xgb_model.predict(X_test)
+
+# Crear DataFrame con valores reales y predichos
+df_results = X_test.copy()
+df_results["real_price"] = y_test.values
+df_results["predicted_price"] = np.round(y_pred, 2)
+
+# Exportar a Excel
+output_file = "comparacion_precios.xlsx"
+df_results.to_excel(output_file, index=False)
+
+print("\n✅ Archivo Excel generado con comparaciones:", output_file)
+
+# Mostrar un preview de las primeras filas
+print("\n=== Preview comparaciones ===")
+print(df_results.head())
+
+from google.colab import files
+
+files.download("comparacion_precios.xlsx")
+
+"""### Histograma del precio (Real vs Predicho)
+
+Este histograma compara la distribución de los precios reales (`Real`) con la distribución de los precios predichos por el modelo (`Predicho`). Idealmente, estas dos distribuciones deberían ser muy similares, lo que indicaría que el modelo está capturando bien la distribución general de los precios.
+
+**Interpretación de Resultados:** Observando este histograma (que compara las distribuciones Real y Predicha), podemos ver que las distribuciones se **superponen considerablemente**, especialmente en el rango de precios más bajos a medios. Esto sugiere que el modelo está logrando capturar la forma general de la distribución de precios, aunque puede haber algunas diferencias sutiles, particularmente en las colas de la distribución (precios muy bajos o muy altos). La similitud de las distribuciones es un buen indicio de que el modelo no está sesgado de manera significativa en su predicción general.
+"""
+
+# Histograma precio (real vs predicho)
+plt.figure(figsize=(8,4))
+plt.hist(y_test, bins=60, alpha=0.7, label='Real')
+plt.hist(y_pred, bins=60, alpha=0.7, label='Predicho')
+plt.title("Histograma del precio (Real vs Predicho)")
+plt.xlabel("Precio")
+plt.ylabel("Frecuencia")
+plt.legend()
+plt.tight_layout()
+# hist_orig = os.path.join(fig_dir, "hist_price_real_vs_predicho.png") # Eliminado: guardar gráfica
+# plt.savefig(hist_orig) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Histograma del log1p(precio) (Real vs Predicho)
+
+Este histograma compara la distribución de los precios reales y predichos después de aplicar la transformación log(1+y). Esta transformación a menudo ayuda a que la distribución sea más simétrica, lo cual es beneficioso para el modelo. Comparar las distribuciones transformadas nos ayuda a ver qué tan bien el modelo predice los valores en esta escala.
+
+**Interpretación de Resultados:** Al observar este histograma de los precios transformados (log1p), notamos que las distribuciones Real y Predicha se **alinean muy de cerca**. Dado que el modelo entrena en esta escala transformada, esta fuerte superposición es un indicador positivo y esperado. Muestra que el modelo es efectivo al predecir los valores en la escala en la que fue optimizado, lo cual es crucial para obtener buenas predicciones finales una vez que se aplica la transformación inversa.
+"""
+
+# Histograma log1p (real vs predicho)
+plt.figure(figsize=(8,4))
+plt.hist(np.log1p(y_test), bins=60, alpha=0.7, label='Real')
+plt.hist(np.log1p(y_pred), bins=60, alpha=0.7, label='Predicho')
+plt.title("Histograma del log1p(precio) (Real vs Predicho)")
+plt.xlabel("log1p(Precio)")
+plt.ylabel("Frecuencia")
+plt.legend()
+plt.tight_layout()
+# hist_log = os.path.join(fig_dir, "hist_price_log1p_real_vs_predicho.png") # Eliminado: guardar gráfica
+# plt.savefig(hist_log) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Gráfico de dispersión: Precio Real vs Precio Predicho
+
+Este gráfico de dispersión muestra la relación entre los precios reales y los precios predichos por el modelo. Cada punto representa un vehículo. La línea discontinua negra representa la situación ideal donde el precio predicho es exactamente igual al precio real. Cuanto más cerca estén los puntos de esta línea, mejor será la precisión del modelo.
+
+**Interpretación de Resultados:** En este gráfico, vemos que la mayoría de los puntos se **concentran muy cerca de la línea diagonal** (la línea donde Predicho = Real). Esto es una fuerte evidencia visual de que el modelo tiene una **alta precisión** en sus predicciones. La agrupación apretada alrededor de la línea indica que los precios predichos están, en general, muy próximos a los precios reales en el conjunto de prueba. Podría observarse una ligera dispersión mayor para precios más altos, lo cual es común en modelos de regresión donde predecir valores extremos es más difícil.
+"""
+
+# Scatter plot: Real vs Predicho
+plt.figure(figsize=(8,6))
+plt.scatter(y_test, y_pred, alpha=0.3)
+plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], 'k--', lw=2) # línea de referencia
+plt.xlabel("Precio Real")
+plt.ylabel("Precio Predicho")
+plt.title("Precio Real vs Precio Predicho")
+plt.tight_layout()
+# scatter_plot_file = os.path.join(fig_dir, "scatter_real_vs_predicho.png") # Eliminado: guardar gráfica
+# plt.savefig(scatter_plot_file) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Importancia de features (Top 20)
+
+Este gráfico de barras horizontales muestra la importancia de las 20 características más relevantes para el modelo XGBoost en la predicción del precio, basada en la ganancia (gain). La importancia se mide por la contribución de cada característica a la mejora de la precisión del modelo.
+
+Las características en la parte superior de la gráfica (mayor ganancia) son las que más influyen en la predicción del precio según este modelo. Podemos ver que características como la marca (`make`), la potencia del motor (`engine_hp`) y el año (`year`) tienen una alta importancia.
+
+**Interpretación de Resultados:** Este gráfico nos indica **cómo el modelo "interpreta" qué características son más relevantes** para predecir el precio. Vemos claramente que `make` (la marca), `engine_hp` (potencia del motor), y `year` (el año del vehículo) son consistentemente las features con mayor ganancia, lo que significa que el modelo las utilizó más para reducir el error en sus decisiones de división durante el entrenamiento. Esto sugiere que, según este modelo y dataset, la marca, la potencia y la antigüedad son los factores más influyentes en la determinación del precio de un vehículo. La presencia de `accident_history_None` en el top 20 también es notable, indicando que la ausencia de historial de accidentes es un factor importante considerado por el modelo.
+"""
+
+# Importancia features (XGBoost)
+# Asegúrate de que imp_df esté disponible desde una celda anterior
+plt.figure(figsize=(8,6))
+plt.barh(imp_df['feature'][::-1], imp_df['importance'][::-1])
+plt.xlabel("Importancia")
+plt.title("Importancia de features (Top 20)")
+plt.tight_layout()
+# featimp_file = os.path.join(fig_dir, "feature_importance.png") # Eliminado: guardar gráfica
+# plt.savefig(featimp_file) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Mapa de calor: correlaciones (numéricas)
+
+Este mapa de calor visualiza la correlación entre las variables numéricas del dataset original y el precio. Aunque las predicciones del modelo se basan en estas características (y las categóricas), este gráfico muestra las relaciones inherentes en los datos de entrada. Los colores indican la fuerza y dirección de la correlación.
+
+**Interpretación de Resultados:** Al observar este mapa de calor, podemos identificar las relaciones lineales entre las variables numéricas. Notamos, por ejemplo, una **fuerte correlación positiva** entre `year` y `price`, y `engine_hp` y `price`, lo que sugiere que los vehículos más nuevos y con mayor potencia tienden a ser más caros. Por otro lado, hay una **fuerte correlación negativa** entre `mileage` y `price`, y `vehicle_age` y `price`, indicando que los vehículos con más kilómetros recorridos o más antiguos tienden a tener precios más bajos. Estas correlaciones son importantes para entender qué características numéricas tienen una relación lineal más directa con el precio y pueden ser predictivas para el modelo.
+"""
+
+# Heatmap (numéricos disponibles)
+num_cols_present = [c for c in numeric_cols if c in df.columns]
+corr = df[num_cols_present + ["price"]].corr()
+plt.figure(figsize=(7,6))
+plt.imshow(corr, aspect='auto', cmap='viridis')
+plt.colorbar()
+plt.xticks(ticks=np.arange(len(corr.columns)), labels=corr.columns, rotation=45, ha='right')
+plt.yticks(ticks=np.arange(len(corr.index)), labels=corr.index)
+plt.title("Mapa de calor: correlaciones (numéricas)")
+plt.tight_layout()
+# heatmap_file = os.path.join(fig_dir, "heatmap_correlaciones.png") # Eliminado: guardar gráfica
+# plt.savefig(heatmap_file) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Gráfico de Residuos (Error de Predicción)
+
+Este gráfico muestra los residuos (la diferencia entre el precio real y el precio predicho) en el eje Y, frente a los precios predichos en el eje X. Un modelo ideal tendría los residuos distribuidos aleatoriamente alrededor de cero, sin mostrar patrones claros. Patrones en este gráfico pueden indicar problemas con el modelo, como que no está capturando bien la relación entre las características y el precio, o que la varianza del error no es constante (heteroscedasticidad).
+
+**Interpretación de Resultados:** Al examinar este gráfico de residuos, idealmente buscaríamos una banda aleatoria de puntos centrados en cero. Si observamos una **distribución generalmente aleatoria alrededor de la línea horizontal en cero**, esto es una buena señal de que el modelo no tiene sesgos sistemáticos importantes en sus predicciones en diferentes rangos de precios. Podría haber una ligera "forma de abanico" donde la dispersión de los residuos aumenta a medida que aumenta el precio predicho, lo cual indicaría **heteroscedasticidad** (la varianza del error no es constante), algo común en problemas de precios. Sin embargo, la falta de patrones curvos fuertes o agrupaciones inusuales sugiere que el modelo está capturando bien las relaciones principales.
+"""
+
+# Histograma de Residuos
+plt.figure(figsize=(8, 6))
+plt.hist(residuals, bins=60)
+plt.xlabel("Residuos")
+plt.ylabel("Frecuencia")
+plt.title("Histograma de Residuos")
+plt.tight_layout()
+# residual_hist_file = os.path.join(fig_dir, "residual_histogram.png") # Eliminado: guardar gráfica
+# plt.savefig(residual_hist_file) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Histograma de Residuos
+
+Este histograma muestra la distribución de los residuos (errores de predicción). Para un buen modelo de regresión, los residuos deberían estar centrados alrededor de cero y tener una distribución aproximadamente normal. Un histograma que se desvía significativamente de esta forma puede sugerir que el modelo no está haciendo predicciones consistentes a lo largo de todo el rango de precios.
+
+**Interpretación de Resultados:** Al visualizar la distribución de los residuos, idealmente veríamos un histograma **centrado alrededor de cero** y con una forma que se asemeje a una **campana (distribución normal)**. Si el histograma está claramente centrado cerca de cero, indica que el modelo no tiene un sesgo general de subestimación o sobreestimación. Si la forma es aproximadamente simétrica y unimodal (un solo pico), sugiere que la mayoría de los errores son pequeños y que los errores más grandes son menos frecuentes, lo cual es deseable. Una desviación significativa de la forma normal (por ejemplo, un sesgo notable, múltiples picos) podría indicar que el modelo no está capturando bien alguna estructura subyacente en los errores.
+"""
+
+# Gráfico de Residuos
+residuals = y_test - y_pred
+
+plt.figure(figsize=(8, 6))
+plt.scatter(y_pred, residuals, alpha=0.3)
+plt.hlines(0, y_pred.min(), y_pred.max(), colors='red', linestyles='--')
+plt.xlabel("Precio Predicho")
+plt.ylabel("Residuos (Precio Real - Precio Predicho)")
+plt.title("Gráfico de Residuos")
+plt.tight_layout()
+# residual_plot_file = os.path.join(fig_dir, "residual_plot.png") # Eliminado: guardar gráfica
+# plt.savefig(residual_plot_file) # Eliminado: guardar gráfica
+plt.show()
+plt.close()
+
+"""### Histograma del precio predicho por el modelo
+
+Este histograma muestra la distribución de los precios predichos por el modelo en el conjunto de prueba. Comparar esta distribución con la del precio original nos ayuda a evaluar qué tan bien el modelo está replicando la distribución real de los precios.
+
+**Interpretación de Resultados:** Al comparar este histograma con el del precio original, buscamos una **similitud en la forma y el rango**. Si la distribución de los precios predichos se parece a la del precio original, sugiere que el modelo está capturando la estructura subyacente de los datos. Una buena correspondencia indica que el modelo no solo predice valores individuales razonablemente bien, sino que también reproduce la distribución general de los precios, lo cual es deseable para un modelo de regresión robusto.
+"""
+
+# Histograma del precio predicho
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(8, 6))
+plt.hist(y_pred, bins=60, alpha=0.7, label='Predicho')
+plt.title("Histograma del precio predicho por el modelo")
+plt.xlabel("Precio Predicho")
+plt.ylabel("Frecuencia")
+plt.legend()
+plt.tight_layout()
+plt.show()
+plt.close()
+
+"""### Histograma de la Variable Objetivo: Precio
+
+Este histograma muestra la distribución del precio original de los vehículos en el dataset. Nos permite ver la forma de la distribución (simétrica, sesgada, etc.) y el rango de precios.
+
+**Interpretación de Resultados:** Al observar este histograma, podemos identificar la forma de la distribución de los precios originales. Es común que los precios de los vehículos tengan una **distribución sesgada hacia la derecha**, con una concentración de vehículos en rangos de precios más bajos a medios y una "cola" que se extiende hacia precios más altos (vehículos de lujo o de alto rendimiento). Comprender esta distribución es fundamental, ya que influye en la elección de modelos y transformaciones (como la transformación logarítmica) para mejorar el rendimiento de la predicción.
+"""
+
+# Histograma de la variable objetivo: precio original
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(8, 6))
+plt.hist(y, bins=60, alpha=0.7, label='Precio Original')
+plt.title("Histograma de la Variable Objetivo: Precio")
+plt.xlabel("Precio")
+plt.ylabel("Frecuencia")
+plt.legend()
+plt.tight_layout()
+plt.show()
+plt.close()
+
+
+
+"""### Gráfico de Barras: Frecuencia de Vehículos por Año
+
+Este gráfico de barras muestra cuántos vehículos hay en el dataset para cada año de fabricación. Es útil para ver la distribución temporal de los vehículos y identificar si hay años con muchos o pocos registros.
+"""
+
+# Gráfico de barras para la frecuencia de vehículos por año
+import matplotlib.pyplot as plt
+import pandas as pd
+
+# Contar la frecuencia de cada año
+year_counts = df['year'].value_counts().sort_index()
+
+plt.figure(figsize=(12, 6))
+year_counts.plot(kind='bar')
+plt.title("Frecuencia de Vehículos por Año")
+plt.xlabel("Año")
+plt.ylabel("Número de Vehículos")
+plt.xticks(rotation=45, ha='right')
+plt.tight_layout()
+plt.show()
+plt.close()
+
+# Gráfico de barras para la frecuencia de vehículos por marca (make)
+import matplotlib.pyplot as plt
+import pandas as pd
+
+# Contar la frecuencia de cada marca
+make_counts = df['make'].value_counts()
+
+plt.figure(figsize=(12, 6))
+make_counts.plot(kind='bar')
+plt.title("Frecuencia de Vehículos por Marca")
+plt.xlabel("Marca")
+plt.ylabel("Número de Vehículos")
+plt.xticks(rotation=90, ha='right') # Rotar etiquetas para mejor legibilidad si hay muchas marcas
+plt.tight_layout()
+plt.show()
+plt.close()
+
+"""### Diagrama de Cajas: Precio vs Marca
+
+Este diagrama de cajas muestra la distribución del precio para cada marca de vehículo en el dataset. Las cajas representan el rango intercuartílico (donde se encuentra el 50% central de los datos), la línea dentro de la caja es la mediana, y los "bigotes" se extienden para mostrar la dispersión de los datos. Los puntos fuera de los bigotes suelen considerarse valores atípicos (outliers).
+
+**Interpretación de Resultados:** Al observar este diagrama de cajas, podemos comparar visualmente la **variabilidad y el rango típico de precios entre diferentes marcas**. Algunas marcas pueden tener cajas más estrechas y medianas más bajas (indicando precios generalmente más bajos y menos variabilidad), mientras que otras pueden mostrar cajas más amplias y medianas más altas (sugiriendo precios promedio más altos y mayor dispersión). La presencia de muchos puntos fuera de los bigotes para ciertas marcas indica que hay vehículos en esas marcas con precios significativamente más altos o más bajos que la mayoría. Este gráfico es útil para entender cómo la marca es un factor diferenciador importante en el rango de precios.
+"""
+
+# Crear diagrama de cajas de precio vs marca
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+
+plt.figure(figsize=(14, 7)) # Ajustar tamaño para mejor visualización
+sns.boxplot(x='make', y='price', data=df)
+plt.title("Diagrama de Cajas: Precio vs Marca")
+plt.xlabel("Marca")
+plt.ylabel("Precio")
+plt.xticks(rotation=90, ha='right') # Rotar etiquetas del eje X para mejor legibilidad
+plt.tight_layout()
+plt.show()
+
+
+
+"""### Diagrama de Cajas: Precio vs Historial de Accidentes
+
+Este diagrama de cajas compara la distribución de precios de los vehículos basándose en su historial de accidentes: 'None', 'Minor' o 'Major'.
+
+**Interpretación de Resultados:** Al examinar este diagrama, esperamos ver una relación entre el historial de accidentes y el precio. Es probable que los vehículos con historial de accidentes ('Minor' o 'Major') tiendan a tener **precios más bajos** en comparación con aquellos que no tienen historial ('None'). Las cajas y medianas más bajas para las categorías con accidentes, así como una posible mayor dispersión en la categoría 'None', apoyarían esta hipótesis. Este gráfico confirma visualmente el impacto negativo que un historial de accidentes puede tener en el precio de reventa de un vehículo.
+"""
+
+# Crear diagrama de cajas de precio vs accident_history
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+
+plt.figure(figsize=(10, 6)) # Ajustar tamaño
+sns.boxplot(x='accident_history', y='price', data=df)
+plt.title("Diagrama de Cajas: Precio vs Historial de Accidentes")
+plt.xlabel("Historial de Accidentes")
+plt.ylabel("Precio")
+plt.tight_layout()
+plt.show()
+
+"""### Gráfico de Dispersión: Precio vs Kilometraje (coloreado por Tipo de Transmisión)
+
+Este gráfico de dispersión muestra la relación entre el precio y el kilometraje de los vehículos, con los puntos coloreados según su tipo de transmisión (drivetrain).
+
+**Interpretación de Resultados:** Al observar este gráfico, generalmente esperamos ver una **tendencia negativa**: a medida que aumenta el kilometraje, el precio tiende a disminuir. Los puntos coloreados por `drivetrain` nos permiten ver si esta relación varía significativamente entre los diferentes tipos de transmisión. Si los puntos de un color específico (un tipo de transmisión) tienden a agruparse de manera diferente o seguir una tendencia distinta, podría indicar que el `drivetrain` es un factor importante que influye en la relación precio-kilometraje.
+"""
+
+# Crear gráfico de dispersión de precio vs mileage coloreado por drivetrain
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+
+plt.figure(figsize=(10, 6))
+sns.scatterplot(x='mileage', y='price', hue='drivetrain', data=df, alpha=0.6)
+plt.title("Precio vs Kilometraje (coloreado por Tipo de Transmisión)")
+plt.xlabel("Kilometraje")
+plt.ylabel("Precio")
+plt.tight_layout()
+plt.show()
